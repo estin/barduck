@@ -27,14 +27,6 @@ topcoat = { version = "0.11", features = ["font-fontsource", "sse", "tailwind", 
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-# There is no system libduckdb to link on musl, so every musl build compiles
-# DuckDB in. Needed beyond `--features bundled` because `topcoat asset
-# bundle` rebuilds the binary itself with no feature flags (see the
-# `release` CI workflow). `json` is compiled in too: the schema uses the JSON
-# type, and a static musl binary cannot autoload extensions at runtime.
-[target.'cfg(target_env = "musl")'.dependencies]
-duckdb = { version = "1.10505", features = ["bundled", "json"] }
-
 [build-dependencies]
 topcoat = { version = "0.11", default-features = false, features = ["tailwind"] }
 
@@ -47,7 +39,11 @@ tempfile = "3.27"
 topcoat-asset = { version = "0.11", features = ["bundler"] }
 
 [features]
-bundled = ["duckdb/bundled"]
+# DuckDB compiled into the binary instead of linked against a system or
+# downloaded shared library, which is what the release tarball ships (see
+# `just release-binary`). `json` is compiled in too: the schema uses the JSON
+# type, and a standalone binary cannot autoload extensions at runtime.
+bundled = ["duckdb/bundled", "duckdb/json"]
 
 [lints.rust]
 unsafe_code = "deny"
