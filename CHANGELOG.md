@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here.
 
+## v0.1.10 (2026-12-20)
+
+### Other
+
+- Ship glibc 2.28 release binary
+
 ## v0.1.9 (2026-11-05)
 
 ### Bug Fixes
