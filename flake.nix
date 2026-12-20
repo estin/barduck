@@ -57,7 +57,7 @@
             doCheck = false;
           };
 
-          # The static musl binary + asset bundle published by the release
+          # The glibc 2.28 binary + asset bundle published by the release
           # workflow (x86_64 only), for installs that skip the Rust build.
           # Pinned by nix/release.json, which CI rewrites after every
           # release (`just release-pin`) — so it tracks the latest published

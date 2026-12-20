@@ -1,4 +1,5 @@
 /target
+/dist
 
 # demo run artifacts
 demo/*.duckdb

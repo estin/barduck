@@ -122,7 +122,10 @@ Build with stable Rust and DuckDB available to the linker, or use
 The build downloads the host Tailwind executable. Web deployments also
 need the Topcoat CLI (`cargo install topcoat-cli --version 0.9.0 --locked`) and
 `topcoat asset bundle --release`; keep `target/release/assets` beside the
-binary. The Nix/home-manager service below is Linux/systemd-specific.
+binary. The release artifact is a glibc 2.28 binary with DuckDB compiled in,
+built by `just release-binary` with `cargo-zigbuild` (needs `zig` and
+`cargo-zigbuild`); `just release-check` runs the full release smoke test.
+The Nix/home-manager service below is Linux/systemd-specific.
 
 CI runs native command execution and parent/descendant cleanup regressions
 on Windows and macOS, alongside the existing Ubuntu suite.
@@ -134,8 +137,8 @@ on Windows and macOS, alongside the existing Ubuntu suite.
 - `packages.<system>.default` (alias `barduck`) — built from source against
   nixpkgs' `duckdb`, with the web UI's Tailwind assets pre-bundled. Use it
   to run an unreleased commit or a local checkout (`path:./barduck`).
-- `packages.x86_64-linux.barduck-bin` — the latest GitHub release's static
-  musl binary and asset bundle, no Rust build. Pinned in `nix/release.json`,
+- `packages.x86_64-linux.barduck-bin` — the latest GitHub release's glibc
+  2.28 binary and asset bundle, no Rust build. Pinned in `nix/release.json`,
   which the release workflow updates after each release (`just
   release-pin` re-pins by hand).
 - `homeManagerModules.default` — a systemd user service:

@@ -28,30 +28,101 @@ run *ARGS:
     topcoat asset bundle --release
     ./target/release/barduck {{ARGS}}
 
+# Build and verify the glibc 2.28 release binary with cargo-zigbuild. DuckDB
+# and its JSON extension are compiled in (`--features bundled`), so the binary
+# links only glibc, no libduckdb. Both rustflags layers are cleared so a local
+# ~/.cargo/config.toml cannot change the compiler flags or the glibc target.
+release-binary:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    target="x86_64-unknown-linux-gnu.2.28"
+    target_dir="x86_64-unknown-linux-gnu"
+    unset RUSTFLAGS CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS
+    cargo zigbuild --release --locked --features bundled --target "$target" \
+      --config "target.${target_dir}.rustflags=[]"
+    binary="target/${target_dir}/release/barduck"
+    ldd_output="$(ldd "$binary")"
+    printf '%s\n' "$ldd_output"
+    while read -r dep; do
+      [ -n "$dep" ] || continue
+      case "$dep" in
+        linux-vdso.so.1|ld-linux-x86-64.so.2|ld-linux-aarch64.so.1|libc.so.6|libm.so.6|libdl.so.2|libpthread.so.0|librt.so.1|libgcc_s.so.1)
+          ;;
+        *)
+          echo "error: unexpected dynamic dependency: $dep" >&2
+          exit 1
+          ;;
+      esac
+    done < <(printf '%s\n' "$ldd_output" | awk 'NF { print $1 }' | sed 's#.*/##' | sort -u)
+    glibc_versions="$(objdump -T "$binary" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/^GLIBC_//' | sort -Vu)"
+    if [ -z "$glibc_versions" ]; then
+      echo "error: no GLIBC symbol versions found in $binary" >&2
+      exit 1
+    fi
+    max_glibc="$(printf '%s\n' "$glibc_versions" | tail -n1)"
+    if [ "$(printf '%s\n2.28\n' "$max_glibc" | sort -V | tail -n1)" != "2.28" ]; then
+      echo "error: $binary requires GLIBC_$max_glibc, newer than 2.28" >&2
+      exit 1
+    fi
+    echo "Maximum GLIBC symbol version: $max_glibc"
+    version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "barduck") | .version')"
+    actual="$("$binary" --version)"
+    printf '%s\n' "$actual"
+    test "$actual" = "barduck $version"
+    echo "Verified glibc release binary: $binary"
+
+# Build the release binary and its matching asset bundle. `topcoat asset
+# bundle` runs its own `cargo build` (with no target or features) before
+# scanning the binary for assets, so route that build through a `cargo` shim
+# that repeats the release zigbuild: it is then a cache hit on the binary
+# `release-binary` just produced, and the bundle matches its asset ids.
+release-bundle:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    just release-binary
+    shim="$(mktemp -d)"
+    trap 'rm -rf "$shim"' EXIT
+    real_cargo="$(command -v cargo)"
+    # Topcoat unsets every CARGO*/RUSTC*/RUSTFLAGS variable before its build;
+    # put back the ones the outer build used so the two fingerprints match.
+    restore_env=""
+    for var in CARGO_HOME CARGO_TARGET_DIR RUSTUP_TOOLCHAIN RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER; do
+      val="${!var:-}"
+      if [ -n "$val" ]; then
+        restore_env+="export $var=\"$val\""$'\n'
+      fi
+    done
+    cat > "$shim/cargo" <<EOF
+    #!/usr/bin/env bash
+    set -euo pipefail
+    PATH="\${PATH#"$shim":}"
+    ${restore_env}
+    # Topcoat also asks cargo for metadata; only reroute its build call.
+    if [ "\${1:-}" != build ]; then
+      exec "$real_cargo" "\$@"
+    fi
+    shift
+    exec "$real_cargo" zigbuild --locked --features bundled --target x86_64-unknown-linux-gnu.2.28 --config "target.x86_64-unknown-linux-gnu.rustflags=[]" "\$@"
+    EOF
+    chmod +x "$shim/cargo"
+    unset RUSTFLAGS CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS
+    PATH="$shim:$PATH" topcoat asset bundle --release
+
 # Release smoke test: build the shippable artifact (release binary +
 # matching asset bundle), boot the daemon on the demo config, and prove
-# the dashboard renders. The bundle must come from the same build as the
-# binary (see `run`); `BUNDLE_TARGET_DIR` selects the cross target dir
-# for musl release builds, defaulting to the native one.
+# the dashboard renders.
 release-check:
     #!/usr/bin/env bash
     set -euo pipefail
-    TARGET_DIR="${BUNDLE_TARGET_DIR:-target}"
-    cargo build --locked --release --features bundled
-    topcoat asset bundle --release
-    BIN="$PWD/$TARGET_DIR/release/barduck"
+    just release-bundle
+    BIN="$PWD/target/x86_64-unknown-linux-gnu/release/barduck"
     test -x "$BIN"
-    # Fully static when built for musl; native glibc builds stay dynamic.
-    if ldd "$BIN" 2>&1 | grep -q "statically linked"; then
-        echo "static binary confirmed"
-    elif [[ "$TARGET_DIR" != "target" ]]; then
-        echo "expected a statically linked binary in $TARGET_DIR" >&2
-        exit 1
-    fi
     TMPDIR="$(mktemp -d)"
     trap 'kill $DAEMON_PID 2>/dev/null; rm -rf "$TMPDIR"' EXIT
     cp demo/config.toml "$TMPDIR/smoke.toml"
-    (cd "$TMPDIR" && "$BIN" daemon -c smoke.toml >daemon.log 2>&1) &
+    # The daemon chdirs to the config file's directory itself, so start it
+    # directly (no subshell) and $! is the daemon PID the trap kills.
+    "$BIN" daemon -c "$TMPDIR/smoke.toml" >"$TMPDIR/daemon.log" 2>&1 &
     DAEMON_PID=$!
     for _ in $(seq 1 60); do
         curl -sf http://127.0.0.1:18420/ -o "$TMPDIR/page.html" && break
@@ -61,12 +132,28 @@ release-check:
     grep -q 'bd-width-toggle' "$TMPDIR/page.html"
     echo "release smoke test passed"
 
+# Build the release artifact and package it with its checksum for GitHub.
+# The tarball keeps `barduck` and `assets/` at the root: the daemon loads
+# the bundle next to its executable, and `barduck-bin` in flake.nix copies
+# both into $out/bin.
+release-assets:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    just release-bundle
+    version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "barduck") | .version')"
+    name="barduck-v${version}-linux-x86_64"
+    mkdir -p dist
+    rm -f "dist/${name}.tar.gz" dist/SHA256SUMS
+    tar -czf "dist/${name}.tar.gz" -C target/x86_64-unknown-linux-gnu/release barduck assets
+    (cd dist && sha256sum "${name}.tar.gz" > SHA256SUMS)
+    echo "Created dist/${name}.tar.gz and dist/SHA256SUMS"
+
 demo:
     just run daemon --config demo/config.toml
 
 # Cut a release: bump the package version, regenerate CHANGELOG.md with
 # git-cliff (see cliff.toml), commit both, tag `v<version>`, and push so
-# the CI `release` job builds and publishes the static musl artifact.
+# the CI `release` job builds and publishes the glibc 2.28 artifact.
 # Usage: `just release` picks the next version from the conventional
 # commits since the last tag (`git cliff --bumped-version`); `just release
 # 0.2.0` (or `v0.2.0`) sets it explicitly. Refuses to run with a dirty
